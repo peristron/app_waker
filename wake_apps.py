@@ -33,7 +33,8 @@ IMPORTANT_APPS: List[str] = [
     "https://multitaskingd0wnsides.streamlit.app",
     "https://notificationsfatigue.streamlit.app",
     "https://fra-maur0-research-viewer.streamlit.app",
-    "https://crawlr-p9c2mhkpwnbwph9aexxrqr.streamlit.app"
+    "https://crawlr-p9c2mhkpwnbwph9aexxrqr.streamlit.app",
+    "https://signalfoundryv4.streamlit.app"
 ]
 
 

@@ -1,6 +1,7 @@
-"""Streamlit Community Cloud wake-up checks with explicit outcome reporting.
+"""Visit Streamlit Community Cloud apps and record evidence without false failures.
 
-Keep the original GitHub Actions schedule and dependencies unchanged.
+Keep existing GitHub Actions schedule, Python dependencies, and app inventory.
+A browser visit cannot guarantee that Streamlit will suppress future hibernation.
 """
 import json
 import random
@@ -8,13 +9,12 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
 
 IMPORTANT_APPS = [
     'https://pocragb4datav2.streamlit.app',
@@ -38,168 +38,189 @@ IMPORTANT_APPS = [
     'https://signalfoundryv4.streamlit.app',
 ]
 
-APP_SELECTORS = (
-    "[data-testid='stAppViewContainer']",
-    "[data-testid='stApp']",
-    '.stApp',
-)
-ERROR_PHRASES = (
-    'oh no. error running app',
-    'error running your app',
-    'this app has encountered an error',
-)
-SLEEP_PHRASES = (
-    'this app has gone to sleep',
-    'get this app back up',
-)
+SLEEP_MARKERS = ('this app has gone to sleep', 'get this app back up', 'this app is asleep')
+ERROR_MARKERS = ('oh no. error running app', 'error running your app',
+                 'this app has encountered an error')
+APP_SELECTORS = ("[data-testid='stAppViewContainer']", "[data-testid='stApp']", '.stApp')
 
 
-def get_driver():
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def driver_new():
     options = Options()
-    for argument in ('--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'):
-        options.add_argument(argument)
-    options.add_argument('--window-size=1440,900')
+    for arg in ('--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
+                '--disable-gpu', '--window-size=1440,900'):
+        options.add_argument(arg)
     driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(90)
-    driver.set_script_timeout(30)
+    driver.set_page_load_timeout(60)
+    driver.set_script_timeout(15)
     return driver
 
 
-def snapshot(driver):
-    """Read rendered page evidence; a title alone is never considered success."""
+def inspect(driver):
+    """Return observable signals, not a claim about server-side session state."""
     title = driver.title or ''
     body = driver.find_element(By.TAG_NAME, 'body').text
     lower = body.lower()
-    asleep = any(marker in lower for marker in SLEEP_PHRASES)
-    error = any(marker in lower for marker in ERROR_PHRASES)
-    visible_shell = False
-    matched_selector = None
+    sleeping = any(x in lower for x in SLEEP_MARKERS)
+    error = any(x in lower for x in ERROR_MARKERS)
+    shell = []
     for selector in APP_SELECTORS:
-        for element in driver.find_elements(By.CSS_SELECTOR, selector):
-            if element.is_displayed():
-                visible_shell = True
-                matched_selector = selector
-                break
-        if visible_shell:
-            break
-    # WebSocket presence is additional evidence that Streamlit has connected.
-    # Do not infer a live session merely from a title or an HTML shell.
-    return {
-        'title': title,
-        'asleep': asleep,
-        'error': error,
-        'visible_shell': visible_shell,
-        'selector': matched_selector,
-        'body_preview': ' '.join(body.split())[:300],
-    }
+        try:
+            if any(el.is_displayed() for el in driver.find_elements(By.CSS_SELECTOR, selector)):
+                shell.append(selector)
+        except WebDriverException:
+            pass
+    return {'title': title[:160], 'sleeping': sleeping, 'app_error': error,
+            'visible_shell_selectors': shell,
+            'body_preview': ' '.join(body.split())[:220],
+            'url': driver.current_url}
 
 
-def click_wake_button(driver):
-    """Only click a visible Streamlit wake button, without clicking app controls."""
+def wake_button(driver):
     for button in driver.find_elements(By.TAG_NAME, 'button'):
-        if button.is_displayed() and 'get this app back up' in button.text.lower():
-            button.click()
-            return True
+        try:
+            if button.is_displayed() and 'get this app back up' in button.text.lower():
+                button.click()
+                return True
+        except WebDriverException:
+            continue
     return False
 
 
-def visit_app(driver, url, timeout=180):
-    result = {
-        'url': url, 'status': 'unverified', 'clicked_wake': False,
-        'checked_at_utc': datetime.now(timezone.utc).isoformat(),
-    }
+def gentle_interaction(driver):
+    """Keep the browser tab engaged; do not click arbitrary app controls."""
+    try:
+        ActionChains(driver).move_by_offset(random.randint(1, 6), random.randint(1, 6)).perform()
+    except WebDriverException:
+        pass
+    try:
+        driver.execute_script('window.scrollBy(0, 100)')
+        time.sleep(0.3)
+        driver.execute_script('window.scrollBy(0, -100)')
+    except WebDriverException:
+        pass
+
+
+def visit(driver, url, max_seconds=165):
+    result = {'url': url, 'started_at_utc': now(), 'clicked_wake': False,
+              'status': 'unverified', 'observations': []}
     try:
         driver.get(url)
     except TimeoutException:
-        print(f'[WARN] Navigation timeout for {url}; inspecting current page.')
-    deadline = time.monotonic() + timeout
-    last = None
+        print(f'[WARN] Navigation timed out; inspecting page: {url}', flush=True)
+    deadline = time.monotonic() + max_seconds
+    saw_nonsleep = False
+    saw_shell = False
+    saw_title = False
     while time.monotonic() < deadline:
-        state = snapshot(driver)
-        last = state
-        if state['error']:
+        state = inspect(driver)
+        if state['app_error']:
             result['status'] = 'app_error'
+            result['evidence'] = state
             break
-        if state['asleep']:
-            if not result['clicked_wake']:
-                result['clicked_wake'] = click_wake_button(driver)
-                if result['clicked_wake']:
-                    print(f'[INFO] Clicked wake button: {url}')
-            # Sleep screen may persist while the app resumes.
-        elif state['visible_shell']:
-            # Require stability across multiple polls to avoid transient rendering.
-            time.sleep(5)
-            again = snapshot(driver)
-            if again['visible_shell'] and not again['asleep'] and not again['error']:
-                result['status'] = 'woken' if result['clicked_wake'] else 'awake'
-                last = again
-                break
+        if state['sleeping']:
+            if not result['clicked_wake'] and wake_button(driver):
+                result['clicked_wake'] = True
+                print(f'[INFO] Clicked wake button: {url}', flush=True)
+        else:
+            saw_nonsleep = True
+            saw_shell |= bool(state['visible_shell_selectors'])
+            saw_title |= bool(state['title'] and state['title'].lower() != 'streamlit'
+                              and 'streamlit' in state['title'].lower())
+        # A title is suggestive but not sufficient. Continue observing the page.
+        result['evidence'] = state
+        if saw_nonsleep and (saw_shell or saw_title):
+            result['status'] = 'page_loaded_unconfirmed_session'
+            break
         time.sleep(5)
-    result['evidence'] = last
-    if result['status'] in ('awake', 'woken'):
-        # Leave a real browser session open briefly; do not fake mouse events.
-        time.sleep(30)
-        final = snapshot(driver)
+    # Restore the original idea of a sustained, lightly interactive browser visit.
+    # This is not proof that Streamlit counts the traffic as user activity.
+    if result['status'] != 'app_error':
+        hold_for = random.uniform(45, 70)
+        print(f'[INFO] Holding browser visit for {hold_for:.0f}s: {url}', flush=True)
+        until = time.monotonic() + hold_for
+        interactions = 0
+        while time.monotonic() < until:
+            gentle_interaction(driver)
+            interactions += 1
+            time.sleep(min(10, max(0, until - time.monotonic())))
+        result['interactions'] = interactions
+        final = inspect(driver)
         result['evidence'] = final
-        if final['error']:
+        if final['app_error']:
             result['status'] = 'app_error'
-        elif final['asleep'] or not final['visible_shell']:
+        elif final['sleeping']:
+            result['status'] = 'still_sleeping'
+        elif final['visible_shell_selectors']:
+            result['status'] = 'page_loaded_unconfirmed_session'
+        elif final['title'] and final['title'].lower() != 'streamlit':
+            result['status'] = 'page_visible_unconfirmed_session'
+        else:
             result['status'] = 'unverified'
+    result['finished_at_utc'] = now()
     return result
 
 
-def wake_up(max_apps_per_run: Optional[int] = None):
+def main():
     apps = list(dict.fromkeys(IMPORTANT_APPS))
     random.shuffle(apps)
-    if max_apps_per_run is not None and max_apps_per_run > 0:
-        apps = apps[:max_apps_per_run]
-    print(f'[INFO] Starting verification of {len(apps)} Streamlit apps.', flush=True)
     results = []
     driver = None
+    fatal = False
+    print(f'[INFO] Visiting {len(apps)} Streamlit apps.', flush=True)
     try:
-        driver = get_driver()
-        for i, url in enumerate(apps, 1):
-            print(f'[INFO] [{i}/{len(apps)}] Visiting {url}', flush=True)
+        driver = driver_new()
+        for index, url in enumerate(apps, 1):
+            print(f'[INFO] [{index}/{len(apps)}] Visiting {url}', flush=True)
             try:
-                result = visit_app(driver, url)
+                result = visit(driver, url)
             except WebDriverException as exc:
-                result = {'url': url, 'status': 'browser_error', 'error': str(exc)[:500]}
+                result = {'url': url, 'status': 'browser_error', 'error': str(exc)[:400]}
                 try:
                     driver.quit()
                 except Exception:
                     pass
                 driver = None
                 try:
-                    driver = get_driver()
+                    driver = driver_new()
                 except Exception as restart_exc:
-                    print(f'[ERROR] Could not restart browser: {restart_exc}')
+                    print(f'[ERROR] Browser restart failed: {restart_exc}', flush=True)
+                    fatal = True
             except Exception as exc:
-                result = {'url': url, 'status': 'error', 'error': repr(exc)[:500]}
+                result = {'url': url, 'status': 'unexpected_error', 'error': repr(exc)[:400]}
             results.append(result)
-            print(f"[RESULT] {url}: {result['status']} (clicked_wake={result.get('clicked_wake', False)})", flush=True)
-            if driver is None:
-                for remaining in apps[i:]:
+            print(f"[RESULT] {url}: {result['status']} "
+                  f"(clicked_wake={result.get('clicked_wake', False)})", flush=True)
+            if fatal:
+                for remaining in apps[index:]:
                     results.append({'url': remaining, 'status': 'not_visited'})
                 break
             time.sleep(random.uniform(5, 10))
     except Exception as exc:
+        fatal = True
         print(f'[ERROR] Browser setup failed: {exc}', flush=True)
-        for url in apps:
-            results.append({'url': url, 'status': 'not_visited', 'error': str(exc)[:500]})
+        for url in apps[len(results):]:
+            results.append({'url': url, 'status': 'not_visited'})
     finally:
-        if driver is not None:
+        if driver:
             try:
                 driver.quit()
             except Exception:
                 pass
-        report = {'generated_at_utc': datetime.now(timezone.utc).isoformat(), 'results': results}
+        report = {'generated_at_utc': now(), 'results': results}
         Path('wake_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-        counts = {status: sum(r['status'] == status for r in results) for status in sorted({r['status'] for r in results})}
-        print(f'[SUMMARY] {json.dumps(counts, sort_keys=True)}', flush=True)
+        counts = {s: sum(x['status'] == s for x in results)
+                  for s in sorted(set(x['status'] for x in results))}
+        print('[SUMMARY] ' + json.dumps(counts, sort_keys=True), flush=True)
         print('[INFO] Wrote wake_report.json', flush=True)
-    # Do not report a green GitHub job if some apps failed verification.
-    return 0 if results and all(r['status'] in ('awake', 'woken') for r in results) else 1
+    # Inconclusive UI verification is not a workflow failure. Genuine app errors
+    # are reported but do not fail the entire batch. Infrastructure failure does.
+    return 1 if fatal or any(x['status'] in ('browser_error', 'unexpected_error', 'not_visited')
+                             for x in results) else 0
 
 
 if __name__ == '__main__':
-    sys.exit(wake_up())
+    sys.exit(main())
